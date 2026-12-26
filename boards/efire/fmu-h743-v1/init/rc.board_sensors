@@ -1,0 +1,28 @@
+#!/bin/sh
+#
+# efire FMU-H743-v1 board sensors init
+#------------------------------------------------------------------------------
+
+board_adc start
+
+# Onboard IMUs on SPI1
+# TODO: verify the rotations (-R) against the actual IMU orientation on the PCB
+lsm6dsv -s start
+bmi088 -A -s start
+bmi088 -G -s start
+
+# Onboard baro on SPI1
+bmp581 -s start
+
+# Onboard magnetometer on SPI1
+lis3mdl -s start
+
+# External compass QMC5883L on GPS1/I2C1 (GPS puck)
+# TODO: verify the rotation against the GPS puck orientation
+qmc5883l -X -b 1 start
+
+# Analog OSD (AT7456) on SPI3
+atxxxx -s start
+
+# Custom flow_laser module (PMW3901 + VL53L1X) on TEL3 RX (PD9)
+flowlaser start -d /dev/ttyS2

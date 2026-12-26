@@ -1,0 +1,6 @@
+menuconfig DRIVERS_OPTICAL_FLOW_FLOWLASER
+	bool "flowlaser"
+	default n
+	---help---
+		Enable support for the custom flow_laser serial optical flow
+		module (STM32G031 + PMW3901MB + VL53L1X,115200 baud).

@@ -1,0 +1,6 @@
+module_name: flow_laser serial optical flow sensor
+serial_config:
+    - command: flowlaser start -d ${SERIAL_DEV}
+      port_config_param:
+        name: SENS_FLOW_CFG
+        group: Sensors

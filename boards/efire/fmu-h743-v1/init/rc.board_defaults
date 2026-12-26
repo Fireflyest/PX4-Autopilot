@@ -1,0 +1,12 @@
+#!/bin/sh
+#
+# board specific defaults
+#------------------------------------------------------------------------------
+
+safety_button start
+
+# RC (ELRS/CRSF) on UART7: port code 300 maps to the RC serial port (/dev/ttyS5)
+param set-default RC_CRSF_PRT_CFG 300
+
+# MAVLink on TEL2 (UART4/ttyS3, DJI port) — TEL1/ttyS2 is reserved for flowlaser
+param set-default MAV_0_CONFIG 102
