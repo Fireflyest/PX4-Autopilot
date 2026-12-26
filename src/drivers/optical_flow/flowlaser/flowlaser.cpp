@@ -106,7 +106,14 @@ private:
 	perf_counter_t      _comms_errors{perf_alloc(PC_COUNT, MODULE_NAME ": com err")};
 
 	uint32_t            _crc_errors{0};
-	uint32_t            _rx_total{0}; // TEMP sniff
+
+	/* last-frame raw fields for diagnostics */
+	int16_t             _last_raw_dx{0};
+	int16_t             _last_raw_dy{0};
+	uint8_t             _last_valid{0};
+	uint8_t             _last_status{0};
+	uint32_t            _motion_frames{0};   /* frames where raw != 0 */
+	int16_t             _raw_peak{0};        /* max |raw| seen */
 
 	void start();
 	void stop();
@@ -165,66 +172,17 @@ Flowlaser::~Flowlaser()
 
 int Flowlaser::init()
 {
-	int ret = PX4_OK;
-
-	/* open fd */
-	_fd = ::open(_port, O_RDONLY | O_NOCTTY | O_NONBLOCK);
-
-	if (_fd < 0) {
-		PX4_ERR("Error opening %s", _port);
+	/* Port is opened lazily in Run() on the persistent work-queue thread:
+	 * this task exits after start() returns, and NuttX closes all of its
+	 * file descriptors on exit (that killed our RX). The wq thread lives
+	 * forever, so the fd must belong to it. */
+	if (_port[0] == '\0') {
+		PX4_ERR("no port specified");
 		return -1;
 	}
 
-	/* Baudrate 115200, 8 bits, no parity, 1 stop bit */
-	unsigned speed = B115200;
-
-	struct termios uart_config {};
-	int termios_state;
-
-	tcgetattr(_fd, &uart_config);
-
-	uart_config.c_oflag &= ~ONLCR;
-
-	if ((termios_state = cfsetispeed(&uart_config, speed)) < 0) {
-		PX4_ERR("CFG: %d ISPD", termios_state);
-		ret = PX4_ERROR;
-	}
-
-	if (ret == PX4_OK && (termios_state = cfsetospeed(&uart_config, speed)) < 0) {
-		PX4_ERR("CFG: %d OSPD", termios_state);
-		ret = PX4_ERROR;
-	}
-
-	uart_config.c_cflag |= (CLOCAL | CREAD);
-	uart_config.c_cflag &= ~CSIZE;
-	uart_config.c_cflag |= CS8;
-	uart_config.c_cflag &= ~PARENB;
-	uart_config.c_cflag &= ~CSTOPB;
-	uart_config.c_cflag &= ~CRTSCTS;
-
-	uart_config.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
-	uart_config.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-	uart_config.c_oflag &= ~OPOST;
-
-	uart_config.c_cc[VMIN] = 1;
-	uart_config.c_cc[VTIME] = 1;
-
-	if (ret == PX4_OK && (termios_state = tcsetattr(_fd, TCSANOW, &uart_config)) < 0) {
-		PX4_ERR("baud %d ATTR", termios_state);
-		ret = PX4_ERROR;
-	}
-
-	/* fd is kept open; configuration persists on the port */
-	if (ret != PX4_OK) {
-		::close(_fd);
-		_fd = -1;
-		return ret;
-	}
-
-	tcflush(_fd, TCIFLUSH);
-	start();
-
-	return ret;
+	start();  /* schedule Run() on the persistent work-queue thread */
+	return PX4_OK;
 }
 
 void Flowlaser::start()
@@ -285,6 +243,20 @@ void Flowlaser::feed(uint8_t c)
 
 		if (_frame_index == FRAME_SIZE) {
 			_frame_index = 0;
+
+			/* capture raw diagnostics regardless of CRC */
+			_last_raw_dx = (int16_t)(_frame[31] | (_frame[32] << 8));
+			_last_raw_dy = (int16_t)(_frame[33] | (_frame[34] << 8));
+			_last_valid = _frame[30];
+			_last_status = _frame[29];
+
+			if (_last_raw_dx != 0 || _last_raw_dy != 0) {
+				_motion_frames++;
+				int16_t m = _last_raw_dx < 0 ? -_last_raw_dx : _last_raw_dx;
+				int16_t n = _last_raw_dy < 0 ? -_last_raw_dy : _last_raw_dy;
+				if (m > _raw_peak) { _raw_peak = m; }
+				if (n > _raw_peak) { _raw_peak = n; }
+			}
 
 			/* CRC covers bytes [2..34], stored at [35] */
 			if (crc8_atm(&_frame[2], FRAME_LEN) == _frame[35]) {
@@ -353,6 +325,26 @@ void Flowlaser::Run()
 			ScheduleDelayed(1000);
 			return;
 		}
+
+		/* configure baud etc. on first successful open */
+		struct termios uart_config {};
+		tcgetattr(_fd, &uart_config);
+		uart_config.c_oflag &= ~ONLCR;
+		cfsetispeed(&uart_config, B115200);
+		cfsetospeed(&uart_config, B115200);
+		uart_config.c_cflag |= (CLOCAL | CREAD);
+		uart_config.c_cflag &= ~CSIZE;
+		uart_config.c_cflag |= CS8;
+		uart_config.c_cflag &= ~PARENB;
+		uart_config.c_cflag &= ~CSTOPB;
+		uart_config.c_cflag &= ~CRTSCTS;
+		uart_config.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+		uart_config.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+		uart_config.c_oflag &= ~OPOST;
+		uart_config.c_cc[VMIN] = 1;
+		uart_config.c_cc[VTIME] = 1;
+		tcsetattr(_fd, TCSANOW, &uart_config);
+		tcflush(_fd, TCIFLUSH);
 	}
 
 	collect();
@@ -388,21 +380,6 @@ int Flowlaser::collect()
 		return -EAGAIN;
 	}
 
-	_rx_total += (uint32_t)ret; // TEMP sniff
-	{
-		static int sniff_shown = 0; // TEMP sniff
-		if (ret > 0 && sniff_shown < 6) {
-			char hex[64];
-			int n = ret > 12 ? 12 : ret;
-			int pos = 0;
-			for (int k = 0; k < n && pos < (int)sizeof(hex) - 4; k++) {
-				pos += snprintf(hex + pos, sizeof(hex) - pos, "%02x ", buf[k]);
-			}
-			PX4_ERR("TEMP rx %d bytes: %s", ret, hex); // TEMP sniff
-			sniff_shown++;
-		}
-	}
-
 	for (int i = 0; i < ret; i++) {
 		feed(buf[i]);
 	}
@@ -415,7 +392,9 @@ void Flowlaser::print_info()
 {
 	PX4_INFO("Using port '%s'", _port);
 	PX4_INFO("CRC errors: %u", (unsigned)_crc_errors);
-	PX4_INFO("TEMP rx total: %u", (unsigned)_rx_total); // TEMP sniff
+	PX4_INFO("last frame: raw_dx=%d raw_dy=%d valid=%u status=%u",
+		 (int)_last_raw_dx, (int)_last_raw_dy, (unsigned)_last_valid, (unsigned)_last_status);
+	PX4_INFO("motion frames seen: %u, raw peak: %d", (unsigned)_motion_frames, (int)_raw_peak);
 	perf_print_counter(_sample_perf);
 	perf_print_counter(_comms_errors);
 }
